@@ -1,0 +1,51 @@
+llama_kivi.py
+   ├── 调用 new_pack.py
+   │      └── 把浮点 KV 量化并打包成 cache（code + scale + mn）
+   └── 调用 matmul.py
+          └── 用浮点 query/attn_weights 与量化 cache 直接做乘法
+
+utils_quant.py
+   └── 另一套通用量化/反量化辅助函数
+       （当前 llama_kivi.py 没有直接 import 它）
+
+
+新 token 进来
+   │
+   ▼
+models/llama_kivi.py
+   │
+   ├─ 1) 生成新的 Q / K / V
+   │
+   ├─ 2) 处理 Key 路径
+   │      ├─ 历史量化 Key cache  --> quant/matmul.py
+   │      │                         用 cuda_bmm_fA_qB_outer(...)
+   │      │                         计算 Q × K_quant^T
+   │      │
+   │      ├─ 历史 residual/full Key --> 直接 torch.matmul
+   │      │                         计算 Q × K_full^T
+   │      │
+   │      ├─ 两部分结果拼起来，得到 attention logits
+   │      │
+   │      └─ 如果 full Key 长度 == residual_length
+   │            --> quant/new_pack.py
+   │                用 triton_quantize_and_pack_along_last_dim(...)
+   │                把这段 full Key 量化后并入量化 cache
+   │
+   ├─ 3) softmax 得到 attention weights
+   │
+   ├─ 4) 处理 Value 路径
+   │      ├─ 对历史量化 Value cache --> quant/matmul.py
+   │      │                         用 cuda_bmm_fA_qB_outer(...)
+   │      │                         计算 A_old × V_quant
+   │      │
+   │      ├─ 对最近 residual/full Value --> 直接 torch.matmul
+   │      │                             计算 A_recent × V_full
+   │      │
+   │      ├─ 两部分相加，得到 attention output
+   │      │
+   │      └─ 如果 full Value 长度 > residual_length
+   │            --> quant/new_pack.py
+   │                只把最老的 1 个 token 量化并追加到量化 cache
+   │
+   ▼
+输出 attn_output
